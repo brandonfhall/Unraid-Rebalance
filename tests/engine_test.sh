@@ -158,10 +158,13 @@ make_fixture; zfs_disks disk1 disk2 disk3 disk4; mkdir -p "$T/zfs/child/disk4/mo
 bash "$ENGINE" run; rc=$?
 check "an unmounted share dataset on the receiver: move skipped, nothing written" \
   '[[ $rc == 0 && $(st skipped) == 1 && ! -e $T/mnt/disk4/movies ]] && grep -q "	skip	dataset disk4/movies exists but is not mounted	" "$T/run/history.tsv"'
-make_fixture; zfs_disks disk1 disk2 disk3 disk4; touch "$T/zfs/nocreate"
+make_fixture extra; zfs_disks disk1 disk2 disk3 disk4; touch "$T/zfs/nocreate"   # extra: several movies items head for disk4
+echo 2600 > "$T/sizes/disk1"   # room for the extra items: a pool's free space is never negative
 bash "$ENGINE" run; rc=$?
-check "a dataset that cannot be created: warned, moved into a plain folder" \
-  '[[ $rc == 0 && $(st done_count) == 1 && -f "$T/mnt/disk4/movies/Movie One (2020)/data.bin" ]] && grep -q "WARNING: could not create ZFS dataset disk4/movies" "$T/rb.log"'
+check "a dataset that cannot be created: error logged, move skipped, nothing written" \
+  '[[ $rc == 0 && $(st state) == done && $(st skipped) -ge 1 && ! -e $T/mnt/disk4/movies ]] && grep -q "ERROR: could not create ZFS dataset disk4/movies for share movies on disk4: cannot create" "$T/rb.log" && grep -q "	skip	could not create dataset disk4/movies	" "$T/run/history.tsv"'
+check "a failed create is tried once, later moves into it skip" \
+  '[[ $(grep -c . "$T/zfs/create.log") == 1 && $(grep -c "	skip	could not create dataset disk4/movies	" "$T/run/history.tsv") == $(grep -cP "\tdisk4\tmovies/" "$T/run/plan.tsv") ]]'
 make_fixture; bash "$ENGINE" plan
 check "a non-ZFS receiver gets no zfs create" '[[ $(st plan_count) == 1 ]] && ! grep -q "zfs create" "$T/run/moves.sh" && ! grep -q "no dataset" "$T/rb.log"'
 

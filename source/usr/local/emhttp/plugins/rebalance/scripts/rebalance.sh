@@ -253,17 +253,19 @@ new_share_dataset() {  # disk share -> prints the dataset to create; nothing whe
   local ds; [[ -e $MNT/$1/$2 ]] && return
   ds=$(zfs_dataset "$MNT/$1"); [[ -n $ds ]] && echo "$ds/$2"
 }
+declare -A SD_FAILED   # dataset -> why it could not be created; later moves into it skip without retrying
 ensure_share_dataset() {  # disk share -> 1 with SD_WHY set when the move must not go ahead
-  local nd; SD_WHY=""
+  local nd err; SD_WHY=""
   nd=$(new_share_dataset "$1" "$2"); [[ -n $nd ]] || return 0
+  [[ -n ${SD_FAILED[$nd]} ]] && { SD_WHY=${SD_FAILED[$nd]}; return 1; }
   if "$ZFS" list -H -o name "$nd" >/dev/null 2>&1; then SD_WHY="dataset $nd exists but is not mounted"; return 1; fi
-  if "$ZFS" create "$nd" 2>/dev/null; then
-    [[ -d $MNT/$1/$2 ]] || { SD_WHY="created dataset $nd but it is not mounted at $MNT/$1/$2"; return 1; }
-    log "Created ZFS dataset $nd for share $2 on $1"
-  else
-    log "WARNING: could not create ZFS dataset $nd - share $2 on $1 will be a plain folder in the root dataset"
+  if ! err=$("$ZFS" create "$nd" 2>&1); then   # never fall back to a plain folder in the root dataset
+    SD_WHY="could not create dataset $nd"; SD_FAILED[$nd]=$SD_WHY
+    log "ERROR: could not create ZFS dataset $nd for share $2 on $1: ${err//$'\n'/ } - moves into it are skipped"
+    return 1
   fi
-  return 0
+  [[ -d $MNT/$1/$2 ]] || { SD_WHY="created dataset $nd but it is not mounted at $MNT/$1/$2"; return 1; }
+  log "Created ZFS dataset $nd for share $2 on $1"
 }
 zfs_snapshot_warn() {  # a moved file's space is not freed on its source while a snapshot still holds it
   local d ds
