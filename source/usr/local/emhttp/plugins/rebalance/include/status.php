@@ -98,8 +98,13 @@ foreach ($plan as $i => $p) {
 
 /* ---------- disks (live df) ---------- */
 $excluded = csv($cfg['EXCLUDE_DISKS'] ?? '');
-$mounts = [];
-foreach (lines('/proc/mounts') as $m) { $f = explode(' ', $m); if (isset($f[1])) $mounts[$f[1]] = true; }
+$mounts = []; $zfsDs = [];
+foreach (lines(getenv('RB_PROC_MOUNTS') ?: '/proc/mounts') as $m) {
+  $f = explode(' ', $m);
+  if (!isset($f[1])) continue;
+  $mounts[$f[1]] = true;
+  if (($f[2] ?? '') === 'zfs') $zfsDs[$f[1]] = $f[0];
+}
 $paths = [];
 foreach (glob("$mnt/disk[0-9]*", GLOB_ONLYDIR) ?: [] as $p) if (getenv('RB_MNT') || isset($mounts[$p])) $paths[] = $p;
 natsort($paths);
@@ -113,6 +118,19 @@ if ($paths) {
   foreach (array_slice($out, 1) as $row) {
     $f = preg_split('/\s+/', trim($row));
     if (count($f) >= 4) $byPath[$f[0]] = [(int)$f[1], (int)$f[2], (int)$f[3]];
+  }
+  /* ZFS: df sees only the near-empty root dataset at /mnt/diskN; zfs "used" counts the share datasets (as the engine does) */
+  $want = array_intersect_key($zfsDs, array_flip($paths));
+  if ($want) {
+    $zfs = trim((string)shell_exec('command -v zfs 2>/dev/null')) ?: '/usr/sbin/zfs';
+    $z = [];
+    exec(escapeshellarg($zfs) . ' list -Hp -o name,used,avail ' . implode(' ', array_map('escapeshellarg', $want)) . ' 2>/dev/null', $z);
+    $byDs = [];
+    foreach ($z as $row) {
+      $f = preg_split('/\s+/', trim($row));
+      if (count($f) === 3 && ctype_digit($f[1]) && ctype_digit($f[2])) $byDs[$f[0]] = [intdiv((int)$f[1], 1024), intdiv((int)$f[2], 1024)];
+    }
+    foreach ($want as $p => $ds) if (isset($byDs[$ds])) { [$u, $a] = $byDs[$ds]; $byPath[$p] = [$u + $a, $u, $a]; }
   }
   foreach ($paths as $p) {
     if (!isset($byPath[$p])) continue;

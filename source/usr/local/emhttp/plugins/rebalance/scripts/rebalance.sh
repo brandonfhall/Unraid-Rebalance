@@ -18,6 +18,8 @@ RUN=${RB_RUN:-/var/local/$PLUGIN}
 LOG=${RB_LOG:-/var/log/$PLUGIN.log}
 MNT=${RB_MNT:-/mnt}
 VAR_INI=${RB_VAR_INI:-/var/local/emhttp/var.ini}
+PROC_MOUNTS=${RB_PROC_MOUNTS:-/proc/mounts}
+ZFS=$(command -v zfs || echo /usr/sbin/zfs)   # the webGui may start the engine with a short PATH
 SHARE_CFG_DIR=${RB_SHARE_CFG:-/boot/config}
 NOTIFY_BIN=${RB_NOTIFY_BIN:-/usr/local/emhttp/webGui/scripts/notify}
 MDCMD=/usr/local/sbin/mdcmd
@@ -189,6 +191,9 @@ item_external_links() {
   done < <(find "$1" -type f -links +1 -printf '%i %n\n' 2>/dev/null | sort | uniq -c)
   return 1
 }
+item_crosses_mount() {  # the item is, or holds, a separate filesystem (e.g. its own ZFS dataset): rsync would empty it, but its folder cannot be removed
+  [[ $( { stat -c %d -- "${1%/*}"; find "$1" -type d -printf '%D\n'; } 2>/dev/null | sort -u | wc -l) -gt 1 ]]
+}
 item_recent() {
   (( SKIP_RECENT_MIN <= 0 )) && return 1
   [[ -n $(find "$1" -newermt "-$SKIP_RECENT_MIN minutes" -print -quit 2>/dev/null) ]]
@@ -203,6 +208,7 @@ item_static_ok() {   # checks that are stable enough to apply while planning
   local -n _r1=$2
   if item_pattern "$1"; then _r1="in-progress file"; return 1; fi
   if $SKIP_HARDLINKED && item_external_links "$1"; then _r1="external hardlink"; return 1; fi
+  if item_crosses_mount "$1"; then _r1="ZFS dataset or mount point"; return 1; fi
   return 0
 }
 item_live_ok() {     # checks that must be made right before the move
@@ -222,11 +228,51 @@ read_disks() {
   while read -r d; do
     [[ -n $RB_MNT ]] || mountpoint -q "$MNT/$d" || continue
     [[ -n $EXCLUDE_DISKS ]] && in_csv "$d" "$EXCLUDE_DISKS" && continue
-    read -r s u a < <(df -k --output=size,used,avail "$MNT/$d" | tail -1)
-    SIZE[$d]=$s; USED[$d]=$u; AVAIL[$d]=$a; DISKS+=("$d")
+    disk_stat "$d" || zfs_fail "$d"
+    SIZE[$d]=$DS_SIZE; USED[$d]=$DS_USED; AVAIL[$d]=$DS_AVAIL; DISKS+=("$d")
   done < <(for p in "$MNT"/disk[0-9]*; do [[ -d $p ]] && echo "${p##*/}"; done | sort -V)
 }
-df_avail() { df -k --output=avail "$MNT/$1" | tail -1 | tr -d ' '; }
+# A ZFS array disk mounts its pool's root dataset at /mnt/diskN, and each share is a child dataset. df there
+# reports only the root dataset's own data (~128 KiB used, size = free space); zfs "used" counts the children.
+zfs_dataset() { awk -v p="$1" '$2 == p && $3 == "zfs" { print $1; exit }' "$PROC_MOUNTS" 2>/dev/null; }
+disk_stat() {  # disk -> DS_SIZE DS_USED DS_AVAIL in KiB, read live; returns 1 when the disk is ZFS but zfs cannot size it
+  local ds u a
+  ds=$(zfs_dataset "$MNT/$1")
+  if [[ -n $ds ]]; then   # never df here: its numbers are known to be wrong on a ZFS disk
+    read -r u a < <("$ZFS" list -Hp -o used,avail "$ds" 2>/dev/null)
+    [[ $u =~ ^[0-9]+$ && $a =~ ^[0-9]+$ ]] || return 1
+    DS_SIZE=$(( (u + a) / 1024 )) DS_USED=$(( u / 1024 )) DS_AVAIL=$(( a / 1024 ))
+  else
+    read -r DS_SIZE DS_USED DS_AVAIL < <(df -k --output=size,used,avail "$MNT/$1" | tail -1)
+  fi
+}
+zfs_fail() { die "$1 is ZFS ($(zfs_dataset "$MNT/$1")) but 'zfs list' cannot size it - stopping rather than trusting df, which sees only the empty root dataset"; }
+# A share missing from a ZFS receiving disk is created as a child dataset of that disk's pool, as Unraid lays
+# shares out, instead of a plain folder inside the root dataset. It inherits the pool's properties.
+new_share_dataset() {  # disk share -> prints the dataset to create; nothing when the share is there already or the disk is not ZFS
+  local ds; [[ -e $MNT/$1/$2 ]] && return
+  ds=$(zfs_dataset "$MNT/$1"); [[ -n $ds ]] && echo "$ds/$2"
+}
+ensure_share_dataset() {  # disk share -> 1 with SD_WHY set when the move must not go ahead
+  local nd; SD_WHY=""
+  nd=$(new_share_dataset "$1" "$2"); [[ -n $nd ]] || return 0
+  if "$ZFS" list -H -o name "$nd" >/dev/null 2>&1; then SD_WHY="dataset $nd exists but is not mounted"; return 1; fi
+  if "$ZFS" create "$nd" 2>/dev/null; then
+    [[ -d $MNT/$1/$2 ]] || { SD_WHY="created dataset $nd but it is not mounted at $MNT/$1/$2"; return 1; }
+    log "Created ZFS dataset $nd for share $2 on $1"
+  else
+    log "WARNING: could not create ZFS dataset $nd - share $2 on $1 will be a plain folder in the root dataset"
+  fi
+  return 0
+}
+zfs_snapshot_warn() {  # a moved file's space is not freed on its source while a snapshot still holds it
+  local d ds
+  for d in "${DISKS[@]}"; do
+    ds=$(zfs_dataset "$MNT/$d"); [[ -n $ds ]] || continue
+    [[ -n $("$ZFS" list -H -t snapshot -o name -r "$ds" 2>/dev/null | head -1) ]] &&
+      log "WARNING: $d has ZFS snapshots - space taken by moved files stays in use on $d until those snapshots are destroyed"
+  done
+}
 
 report() {
   log "$1  (target fill: $(awk -v p="$ratio_ppm" 'BEGIN{printf "%.2f", p/10000}')%)"
@@ -275,7 +321,7 @@ history() {  # idx result reason kib src dst start end rel
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$@" >> "$RUN/history.tsv"
 }
 write_move_script() {  # plan.tsv -> moves.sh: the dry run's moves as the exact commands, to read; nothing runs it
-  local idx sz src dst rel
+  local idx sz src dst rel nd line; local -A made
   { printf '%s\n' '#!/bin/bash' \
       '# Array Rebalance - move plan from a dry run, for review only.' \
       '# Start rebalance in the dashboard rebuilds the plan from current disk usage,' \
@@ -285,6 +331,11 @@ write_move_script() {  # plan.tsv -> moves.sh: the dry run's moves as the exact 
       '# verification and empty-folder cleanup.' \
       'echo "Review only - start the rebalance from the dashboard"; exit 1'
     while IFS=$'\t' read -r idx sz src dst rel; do
+      nd=$(new_share_dataset "$dst" "${rel%%/*}")
+      if [[ -n $nd && -z ${made[$nd]} ]]; then
+        made[$nd]=1; LC_ALL=${QUOTE_LC:-C} printf -v line '%q ' zfs create "$nd"
+        printf '\n# share %s has no dataset on %s yet\n%s\n' "${rel%%/*}" "$dst" "${line% }"
+      fi
       rsync_argv "$src" "$dst" "$rel"
       printf '\n# %s  %s  %s -> %s\n%s\n' "$idx" "$(human "$sz")" "$MNT/$src/$rel" "$MNT/$dst/" "$RSYNC_LINE"
     done < "$RUN/plan.tsv"
@@ -324,6 +375,7 @@ GLOBAL_EXC=$(cfg_val shareUserExclude "$SHARE_CFG_DIR/share.cfg")
 
 read_disks
 (( ${#DISKS[@]} >= 2 )) || die "Need at least two array disks to rebalance"
+zfs_snapshot_warn
 for d in "${DISKS[@]}"; do printf '%s\t%s\t%s\n' "$d" "${SIZE[$d]}" "${USED[$d]}"; done > "$RUN/start.tsv"
 
 tot_size=0; tot_used=0
@@ -337,7 +389,7 @@ st_set target_ppm "$ratio_ppm"
 report "BEFORE"
 
 # ---------- PLAN (simulated greedy, largest items first) ----------
-declare -A EXHAUSTED DONE PLANNED_AT NOCAND
+declare -A EXHAUSTED DONE PLANNED_AT NOCAND NEWDS
 plan_count=0; plan_kib=0; plan_skipped=0
 : > "$RUN/plan.tsv"
 while :; do
@@ -382,6 +434,8 @@ while :; do
     PLANNED_AT["$recv|$rel"]=1
     (( USED[$donor] -= sz, AVAIL[$donor] += sz, USED[$recv] += sz, AVAIL[$recv] -= sz ))
     log "PLAN $plan_count  $(human "$sz")  $MNT/$donor/$rel  ->  $recv"
+    nd=$(new_share_dataset "$recv" "$share")
+    [[ -n $nd && -z ${NEWDS[$nd]} ]] && { NEWDS[$nd]=1; log "PLAN  share $share has no dataset on $recv - the run creates $nd"; }
     st_set plan_count "$plan_count" plan_kib "$plan_kib" plan_skipped "$plan_skipped"
     picked=1; break
   done < "$RUN/cand.$donor"
@@ -420,8 +474,10 @@ while IFS=$'\t' read -r idx sz src dst rel; do
   t0=$EPOCHSECONDS; reason=""
   if   [[ ! -e $MNT/$src/$rel ]]; then reason="source no longer exists"
   elif [[ -e $MNT/$dst/$rel ]];   then reason="already exists on $dst"
-  elif (( $(df_avail "$dst") - sz < MIN_FREE_KB )); then reason="not enough free space on $dst"
-  else item_live_ok "$MNT/$src/$rel" reason
+  elif ! disk_stat "$dst"; then zfs_fail "$dst"
+  elif (( DS_AVAIL - sz < MIN_FREE_KB )); then reason="not enough free space on $dst"
+  elif item_live_ok "$MNT/$src/$rel" reason; then
+    ensure_share_dataset "$dst" "${rel%%/*}" || reason=$SD_WHY
   fi
   if [[ -n $reason ]]; then
     log "SKIP  $(human "$sz")  $MNT/$src/$rel  ($reason)"

@@ -21,8 +21,9 @@ st() { sed -n "s/^$1=//p" "$T/run/status" 2>/dev/null; }
 started() { for _ in $(seq 40); do [[ -n $(st state) ]] && return; sleep 0.25; done; }   # status is written after the engine clears the control file
 
 make_fixture() {
-  rm -rf "$T/mnt" "$T/run" "$T/sizes" "$T/cfg" "$T/bin" "$T/notify.log"
-  mkdir -p "$T/bin" "$T/sizes" "$T/run" "$T/cfg/shares"
+  rm -rf "$T/mnt" "$T/run" "$T/sizes" "$T/cfg" "$T/bin" "$T/notify.log" "$T/zfs"
+  mkdir -p "$T/bin" "$T/sizes" "$T/run" "$T/cfg/shares" "$T/zfs"
+  : > "$T/mounts"   # the mount table the engine and status.php read: no ZFS disks unless zfs_disks adds them
   cat > "$T/bin/df" <<EOF
 #!/bin/bash
 fields=""; paths=()
@@ -30,11 +31,38 @@ for a in "\$@"; do case \$a in -k) ;; --output=*) fields=\${a#--output=};; *) pa
 IFS=, read -ra F <<< "\$fields"; echo "\${F[*]}"
 for p in "\${paths[@]}"; do
   d=\${p##*/}; size=\$(cat "$T/sizes/\$d"); used=\$(du -sk "\$p" | cut -f1); avail=\$((size - used)); row=()
+  # a ZFS disk: df sees only the empty pool root dataset - size = free space, used ~0 (128 KiB on a real
+  # 12 TB disk, a rounding error there, but not on these ~2 MiB fake disks)
+  [[ -e "$T/zfs/\$d" ]] && { used=0; size=\$avail; }
   for f in "\${F[@]}"; do case \$f in target) row+=("\$p");; size) row+=("\$size");; used) row+=("\$used");; avail) row+=("\$avail");; esac; done
   echo "\${row[*]}"
 done
 EOF
   chmod +x "$T/bin/df"
+  cat > "$T/bin/zfs" <<EOF
+#!/bin/bash
+# zfs list -Hp -o <name,used,avail> <pool>...   -> bytes, used counting the child datasets
+# zfs list -H -o name <pool>/<share>            -> exists if created (or registered in \$T/zfs/child)
+# zfs list -H -t snapshot -o name -r <pool>
+# zfs create <pool>/<share>                     -> mounts it at \$T/mnt/<pool>/<share>; logged to \$T/zfs/create.log
+[[ -e "$T/zfs/broken" ]] && { echo "zfs: broken" >&2; exit 1; }
+if [[ \$1 == create ]]; then
+  echo "\$2" >> "$T/zfs/create.log"; [[ -e "$T/zfs/nocreate" ]] && { echo "cannot create '\$2'" >&2; exit 1; }
+  mkdir -p "$T/zfs/child/\$2" "$T/mnt/\$2"; exit 0
+fi
+cols=""; type=""; ds=(); shift   # past "list"
+while ((\$#)); do case \$1 in -o) cols=\$2; shift;; -t) type=\$2; shift;; -*) ;; *) ds+=("\$1");; esac; shift; done
+for d in "\${ds[@]}"; do
+  if [[ \$type == snapshot ]]; then [[ -e "$T/zfs/\$d.snap" ]] && echo "\$d@auto-1"; continue; fi
+  if [[ \$d == */* ]]; then [[ -d "$T/zfs/child/\$d" ]] && { echo "\$d"; continue; }; echo "cannot open '\$d': dataset does not exist" >&2; exit 1; fi
+  [[ -e "$T/zfs/\$d" && ! -e "$T/zfs/broken-\$d" ]] || { echo "cannot open '\$d': dataset does not exist" >&2; exit 1; }
+  used=\$(du -sk "$T/mnt/\$d" | cut -f1); size=\$(cat "$T/sizes/\$d"); row=()
+  IFS=, read -ra C <<< "\$cols"
+  for c in "\${C[@]}"; do case \$c in name) row+=("\$d");; used) row+=(\$((used * 1024)));; avail) row+=(\$(((size - used) * 1024)));; esac; done
+  (IFS=\$'\t'; echo "\${row[*]}")
+done
+EOF
+  chmod +x "$T/bin/zfs"
   printf '#!/bin/bash\necho "$*" >> "%s/notify.log"\n' "$T" > "$T/bin/notify"; chmod +x "$T/bin/notify"   # records each notify call: ... -i <level>
   local M=$T/mnt
   mk() { mkdir -p "$M/$1/$2"; dd if=/dev/urandom of="$M/$1/$2/data.bin" bs=4k count=$(( $3 / 4 )) status=none; }
@@ -54,7 +82,12 @@ EOF
   printf 'TOLERANCE_PCT="5"\nMIN_FREE_GB="0"\nSKIP_RECENT_MIN="15"\nNOTIFY="false"\r\n' > "$T/rb.cfg"
 }
 
-export RB_MNT=$T/mnt RB_RUN=$T/run RB_LOG=$T/rb.log RB_VAR_INI=$T/var.ini RB_SHARE_CFG=$T/cfg RB_CFG=$T/rb.cfg RB_NOTIFY_BIN=$T/bin/notify
+zfs_disks() {  # mount each named fake disk as the root dataset of a ZFS pool of the same name, as Unraid does
+  local d
+  for d in "$@"; do printf '%s %s zfs rw,xattr,posixacl 0 0\n' "$d" "$T/mnt/$d" >> "$T/mounts"; touch "$T/zfs/$d"; done
+}
+
+export RB_MNT=$T/mnt RB_RUN=$T/run RB_LOG=$T/rb.log RB_VAR_INI=$T/var.ini RB_SHARE_CFG=$T/cfg RB_CFG=$T/rb.cfg RB_NOTIFY_BIN=$T/bin/notify RB_PROC_MOUNTS=$T/mounts
 export PATH=$T/bin:$PATH
 
 echo "== plan (dry run)"
@@ -100,6 +133,73 @@ check "pid file cleaned up"                  '[[ ! -f $T/run/pid ]]'
 json=$(php "$STATUS")
 check "status.php returns valid JSON with state done" \
   'python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d[\"state\"]==\"done\" and d[\"done\"][\"count\"]==1 and len(d[\"disks\"])==4" "$json"'
+
+echo "== ZFS array disks (df sees only each pool's empty root dataset)"
+make_fixture; zfs_disks disk1 disk2 disk3 disk4
+RB_PROC_MOUNTS=$T/no-mounts bash "$ENGINE" plan; rc=$?   # sizes from df alone: the reported bug
+check "fixture reproduces the bug: df alone plans nothing on ZFS" '[[ $rc == 0 && $(st plan_count) == 0 && $(st msg) == *"already balanced"* ]]'
+bash "$ENGINE" plan; rc=$?
+d1used=$(du -sk "$T/mnt/disk1" | cut -f1)
+check "ZFS dry run plans the same move as on xfs" '[[ $rc == 0 && $(st plan_count) == 1 ]] && grep -qP "^1\t\d+\tdisk1\tdisk4\tmovies/Movie One \(2020\)$" "$T/run/plan.tsv"'
+check "ZFS disk size and used come from zfs, not df" 'grep -qP "^disk1\t2000\t$d1used$" "$T/run/start.tsv"'
+check "status.php reports ZFS disk size and used from zfs" \
+  'php "$STATUS" | python3 -c "import json,sys; d=json.load(sys.stdin)[\"disks\"][0]; assert (d[\"name\"],d[\"size\"],d[\"used\"])==(\"disk1\",2000,$d1used), d"'
+check "no snapshot warning when the pools have no snapshots" '! grep -q "ZFS snapshots" "$T/rb.log"'
+# disk4 has no movies share: the planned move needs a new movies dataset there
+check "dry run says which share dataset the run creates" 'grep -q "PLAN  share movies has no dataset on disk4 - the run creates disk4/movies" "$T/rb.log"'
+check "dry run creates no dataset" '[[ ! -e $T/zfs/create.log && ! -e $T/mnt/disk4/movies ]]'
+check "move script creates the dataset before the first move into it" \
+  '[[ $(grep -E "^(zfs|rsync) " "$T/run/moves.sh" | head -1) == "zfs create disk4/movies" && $(grep -c "^zfs create" "$T/run/moves.sh") == 1 ]]'
+bash "$ENGINE" run; rc=$?
+check "ZFS run moves the item" '[[ $rc == 0 && $(st state) == done && $(st done_count) == 1 && -f "$T/mnt/disk4/movies/Movie One (2020)/data.bin" ]]'
+check "the run created disk4/movies as a dataset, once" '[[ $(cat "$T/zfs/create.log" 2>/dev/null) == disk4/movies ]] && grep -q "Created ZFS dataset disk4/movies for share movies on disk4" "$T/rb.log"'
+
+make_fixture; zfs_disks disk1 disk2 disk3 disk4; mkdir -p "$T/zfs/child/disk4/movies"   # the dataset exists but is not mounted
+bash "$ENGINE" run; rc=$?
+check "an unmounted share dataset on the receiver: move skipped, nothing written" \
+  '[[ $rc == 0 && $(st skipped) == 1 && ! -e $T/mnt/disk4/movies ]] && grep -q "	skip	dataset disk4/movies exists but is not mounted	" "$T/run/history.tsv"'
+make_fixture; zfs_disks disk1 disk2 disk3 disk4; touch "$T/zfs/nocreate"
+bash "$ENGINE" run; rc=$?
+check "a dataset that cannot be created: warned, moved into a plain folder" \
+  '[[ $rc == 0 && $(st done_count) == 1 && -f "$T/mnt/disk4/movies/Movie One (2020)/data.bin" ]] && grep -q "WARNING: could not create ZFS dataset disk4/movies" "$T/rb.log"'
+make_fixture; bash "$ENGINE" plan
+check "a non-ZFS receiver gets no zfs create" '[[ $(st plan_count) == 1 ]] && ! grep -q "zfs create" "$T/run/moves.sh" && ! grep -q "no dataset" "$T/rb.log"'
+
+make_fixture; zfs_disks disk1 disk2 disk3 disk4; touch "$T/zfs/disk1.snap"
+bash "$ENGINE" plan; rc=$?
+check "a pool with snapshots is warned about" '[[ $rc == 0 ]] && grep -q "WARNING: disk1 has ZFS snapshots" "$T/rb.log" && ! grep -q "WARNING: disk2" "$T/rb.log"'
+make_fixture; zfs_disks disk1 disk2 disk3 disk4; touch "$T/zfs/broken-disk3"   # one ZFS disk that zfs cannot size
+bash "$ENGINE" plan; rc=$?
+check "a ZFS disk that zfs cannot size stops the plan (no df fallback)" \
+  '[[ $rc == 1 && $(st state) == error && $(st msg) == "disk3 is ZFS (disk3) but '"'"'zfs list'"'"' cannot size it"* && ! -s $T/run/plan.tsv ]]'
+make_fixture; zfs_disks disk1 disk2 disk3 disk4
+mkdir -p "$T/brk"; REAL_CAT=$(command -v cat)
+cat > "$T/brk/cat" <<EOF
+#!/bin/bash
+# the engine reads the control file with cat before each move: zfs stops answering for disk4 from then on
+[[ \$1 == "$T/run/control" ]] && touch "$T/zfs/broken-disk4"
+exec "$REAL_CAT" "\$@"
+EOF
+chmod +x "$T/brk/cat"
+PATH=$T/brk:$PATH bash "$ENGINE" run; rc=$?
+check "a ZFS receiver that zfs cannot size before a move stops the run" '[[ $rc == 1 && $(st state) == error && $(st msg) == "disk4 is ZFS"* && ! -e $T/mnt/disk4/movies ]]'
+
+echo "== an item that is its own filesystem (a ZFS child dataset) is left out"
+make_fixture
+if mount -t tmpfs rbtest "$T/mnt/disk1/movies/Movie One (2020)" 2>/dev/null; then   # needs root with mount rights (docker --privileged)
+  dd if=/dev/urandom of="$T/mnt/disk1/movies/Movie One (2020)/data.bin" bs=4k count=100 status=none
+  find "$T/mnt/disk1/movies/Movie One (2020)" -exec touch -h -d '2 hours ago' {} +
+  bash "$ENGINE" plan; rc=$?
+  check "a mount point at item depth is never planned" '[[ $rc == 0 ]] && ! grep -q "Movie One" "$T/run/plan.tsv" && grep -q "PLAN-SKIP.*Movie One (2020)  (ZFS dataset or mount point)" "$T/rb.log"'
+  umount "$T/mnt/disk1/movies/Movie One (2020)"
+  make_fixture; mkdir -p "$T/mnt/disk1/movies/Movie One (2020)/extras"
+  mount -t tmpfs rbtest "$T/mnt/disk1/movies/Movie One (2020)/extras"
+  bash "$ENGINE" plan; rc=$?
+  check "an item holding a mount point is never planned" '[[ $rc == 0 ]] && ! grep -q "Movie One" "$T/run/plan.tsv" && grep -q "(ZFS dataset or mount point)" "$T/rb.log"'
+  umount "$T/mnt/disk1/movies/Movie One (2020)/extras"
+else
+  echo "  skip  mount-point checks (no mount rights here; run the suite in docker --privileged)"
+fi
 
 echo "== dry run on a balanced array"
 make_fixture; rm -rf "$T"/mnt/disk*/*               # empty disks: nothing is over target
